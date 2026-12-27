@@ -39,6 +39,22 @@ $Patches = @(
                          After  = '51 E8 A8 82 FC FF 83 F8 01 75 0A 6A 0A FF 15 10 62 44 00 EB EC 59 E9 23 B2 FC FF'
                          Name = 'Routine: wait for key release' }
     @{ Offset = 0x0F6FF; Before = 'E8 EC 1A 00 00'; After = 'E8 AE 68 03 00'; Name = 'Intro menu item: call the routine' }
+
+    # Random crash while playing: each image is loaded into a large block, then shrunk with
+    # realloc, but its table of row addresses is not updated. Windows 98 shrank blocks in place;
+    # current Windows may move them, and drawing the image across the edge of the screen then
+    # reads freed memory. Keep the block as it is.
+    #   call realloc  ->  mov eax,[esp] ; nop ; nop   (returns the same block)
+    @{ Offset = 0x0781F; Before = 'E8 A9 93 02 00'; After = '8B 04 24 90 90'; Name = 'Images: do not move loaded blocks' }
+
+    # ZQSD keys (WASD on a QWERTY keyboard) in addition to the arrows. The game has a table of
+    # 16 (scan code, action) pairs and uses 7; the routine fills 4 more, then continues to
+    # DirectInputCreate, whose call it replaces.
+    #   mov [esi+table+n],(scan code << 16 | action)  x4 ; jmp DirectInputCreate
+    @{ Offset = 0x45FCD; Before = '00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00'
+                         After  = 'C7 86 28 01 00 00 01 00 11 00 C7 86 2C 01 00 00 02 00 1F 00 C7 86 30 01 00 00 04 00 1E 00 C7 86 34 01 00 00 08 00 20 00 E9 04 50 FE FF'
+                         Name = 'Routine: add the ZQSD keys' }
+    @{ Offset = 0x05763; Before = 'E8 96 58 02 00'; After = 'E8 65 08 04 00'; Name = 'Keyboard setup: call the routine' }
 )
 
 function ConvertFrom-Hex([string]$Hex) { , [byte[]]($Hex -split ' ' | ForEach-Object { [Convert]::ToByte($_, 16) }) }

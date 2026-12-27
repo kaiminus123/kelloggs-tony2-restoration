@@ -11,8 +11,9 @@ Télécharger le dépôt, puis double-cliquer sur **`Play.bat`**. Il n'y a rien 
 et aucun droit administrateur n'est nécessaire.
 
 - `Play without videos.bat` va directement à l'écran-titre.
-- `Entrée` passe une vidéo et valide dans les menus, les flèches déplacent le personnage,
-  `Échap` met en pause.
+- `Entrée` passe une vidéo et valide dans les menus, `Échap` met en pause.
+- Le personnage se déplace avec les flèches ou avec `Z` `Q` `S` `D` (`W` `A` `S` `D` sur un
+  clavier QWERTY).
 - **Options > Supersmooth mode** fait passer l'affichage d'environ 36 à 60 images par seconde.
 - Les réglages et les parties sont enregistrés dans le registre, sous
   `HKEY_CURRENT_USER\Software\Kellogg\NewAdventures`.
@@ -26,6 +27,7 @@ et aucun droit administrateur n'est nécessaire.
 | La langue était choisie par l'installeur ; sans elle, les menus sont vides. | Français par défaut. |
 | Les réglages et sauvegardes vont dans `HKEY_LOCAL_MACHINE`, réservé à l'administrateur. | Redirigés vers `HKEY_CURRENT_USER`. |
 | Le menu « Intro » n'affiche rien : la vidéo démarre avant que la touche Entrée soit relâchée, ce qui la coupe. | Le jeu attend le relâchement de la touche. |
+| Le jeu plante au hasard en pleine partie : il garde les adresses d'images que Windows a déplacées en mémoire, ce que Windows 98 ne faisait pas. | Les images restent à leur place. |
 | Le mode 16 bits n'est plus qu'émulé, et l'image est corrompue après un Alt+Tab. | `ddraw.dll` affiche le jeu à la résolution du bureau. |
 
 ## Contenu du dépôt
