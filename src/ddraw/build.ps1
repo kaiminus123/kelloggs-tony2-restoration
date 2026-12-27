@@ -36,6 +36,11 @@ try {
         DirectDrawEnumerateW = 'My_EnumerateW'; DirectDrawEnumerateExA = 'My_EnumerateExA'
         DirectDrawEnumerateExW = 'My_EnumerateExW'; DllGetClassObject = 'My_DllGetClassObject'
     }
+    # Internal functions of the real DLL, needed by d3dim.dll and others
+    foreach ($name in ('AcquireDDThreadLock ReleaseDDThreadLock CompleteCreateSysmemSurface D3DParseUnknownCommand DDGetAttachedSurfaceLcl DDInternalLock DDInternalUnlock ' +
+                       'DSoundHelp DllCanUnloadNow GetDDSurfaceLocal GetOLEThunkData GetSurfaceFromDC RegisterSpecialCase SetAppCompatData' -split ' ')) {
+        $exports[$name] = "My_$name"
+    }
     $exportArgs = $exports.Keys | ForEach-Object { "/export:$_=$($exports[$_])" }
     $dllOut = Join-Path $PSScriptRoot '..\..\game\ddraw.dll'
     Invoke-Tool lld-link /nologo /dll /machine:x86 /nodefaultlib /safeseh:no /subsystem:windows /Brepro `

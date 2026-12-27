@@ -405,10 +405,18 @@ static void *draw2_vtbl[24] = { COMMON, d2_SetDisplayMode, f22, f23 };
 
 /* ------------------------------------------------------------ Exported functions */
 
-static void *g_real[8];
-static const char *const g_names[8] = {
+/* All 22 exports of the real DLL are provided: Windows components loaded into the game, such
+ * as d3dim.dll, import its internal functions and fail to load if one is missing. */
+#define EXPORTS 22
+static void *g_real[EXPORTS];
+static const char *const g_names[EXPORTS] = {
     "DirectDrawCreate", "DirectDrawCreateEx", "DirectDrawCreateClipper", "DirectDrawEnumerateA",
-    "DirectDrawEnumerateW", "DirectDrawEnumerateExA", "DirectDrawEnumerateExW", "DllGetClassObject"
+    "DirectDrawEnumerateW", "DirectDrawEnumerateExA", "DirectDrawEnumerateExW", "DllGetClassObject",
+    "AcquireDDThreadLock", "ReleaseDDThreadLock", "CompleteCreateSysmemSurface",
+    "D3DParseUnknownCommand", "DDGetAttachedSurfaceLcl", "DDInternalLock",
+    "DDInternalUnlock", "DSoundHelp", "DllCanUnloadNow",
+    "GetDDSurfaceLocal", "GetOLEThunkData", "GetSurfaceFromDC",
+    "RegisterSpecialCase", "SetAppCompatData"
 };
 
 static int load_real(void)
@@ -420,7 +428,7 @@ static int load_real(void)
     n = GetSystemDirectoryA(path, 260);
     for (i = 0; i < 11; i++) path[n + i] = "\\ddraw.dll"[i];
     if (!(lib = LoadLibraryA(path))) return 0;
-    for (i = 0; i < 8; i++) g_real[i] = GetProcAddress(lib, g_names[i]);
+    for (i = 0; i < EXPORTS; i++) g_real[i] = GetProcAddress(lib, g_names[i]);
     return g_real[0] != 0;
 }
 
@@ -445,6 +453,20 @@ EXPORT_FORWARD(My_EnumerateW, 4)
 EXPORT_FORWARD(My_EnumerateExA, 5)
 EXPORT_FORWARD(My_EnumerateExW, 6)
 EXPORT_FORWARD(My_DllGetClassObject, 7)
+EXPORT_FORWARD(My_AcquireDDThreadLock, 8)
+EXPORT_FORWARD(My_ReleaseDDThreadLock, 9)
+EXPORT_FORWARD(My_CompleteCreateSysmemSurface, 10)
+EXPORT_FORWARD(My_D3DParseUnknownCommand, 11)
+EXPORT_FORWARD(My_DDGetAttachedSurfaceLcl, 12)
+EXPORT_FORWARD(My_DDInternalLock, 13)
+EXPORT_FORWARD(My_DDInternalUnlock, 14)
+EXPORT_FORWARD(My_DSoundHelp, 15)
+EXPORT_FORWARD(My_DllCanUnloadNow, 16)
+EXPORT_FORWARD(My_GetDDSurfaceLocal, 17)
+EXPORT_FORWARD(My_GetOLEThunkData, 18)
+EXPORT_FORWARD(My_GetSurfaceFromDC, 19)
+EXPORT_FORWARD(My_RegisterSpecialCase, 20)
+EXPORT_FORWARD(My_SetAppCompatData, 21)
 
 i32 STD DllMain(H instance, u32 reason, void *reserved)
 {
