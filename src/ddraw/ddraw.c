@@ -1,0 +1,454 @@
+/*
+ * Replacement ddraw.dll for "Invasion au pays de Kellogg's" (Tony2.exe, 1999).
+ *
+ * The game wants a 640x400 16-bit display mode, which Windows 10/11 only emulates
+ * (and whose colors break after Alt+Tab). Placed next to Tony2.exe, this DLL keeps the
+ * desktop resolution and shows the scaled-up game image in an ordinary full-screen window.
+ *
+ *  - The screen (primary surface + back buffer) is handled entirely here.
+ *  - Everything else is forwarded to the real Windows DirectDraw, which DirectShow
+ *    needs to decode the MPEG videos.
+ *
+ * No dependencies: neither the Windows SDK nor a C library. See build.ps1.
+ */
+
+typedef unsigned char  u8;
+typedef unsigned short u16;
+typedef unsigned int   u32;
+typedef int            i32;
+typedef long long      i64;
+typedef void          *H;
+typedef struct { i32 left, top, right, bottom; } RECT;
+typedef struct { u32 size; RECT monitor, work; u32 flags; } MONITORINFO;
+
+#define API __declspec(dllimport)
+#define STD __stdcall
+
+/* kernel32 */
+API H    STD LoadLibraryA(const char *);
+API void*STD GetProcAddress(H, const char *);
+API u32  STD GetSystemDirectoryA(char *, u32);
+API i32  STD QueryPerformanceCounter(i64 *);
+API i32  STD QueryPerformanceFrequency(i64 *);
+API void STD Sleep(u32);
+/* user32 */
+API H    STD GetDC(H);
+API i32  STD ReleaseDC(H, H);
+API i32  STD GetClientRect(H, RECT *);
+API i32  STD SetWindowPos(H, H, i32, i32, i32, i32, u32);
+API H    STD MonitorFromWindow(H, u32);
+API i32  STD GetMonitorInfoA(H, MONITORINFO *);
+API i32  STD SetProcessDPIAware(void);
+/* gdi32 */
+API i32  STD SetStretchBltMode(H, i32);
+API i32  STD SetBrushOrgEx(H, i32, i32, void *);
+API i32  STD PatBlt(H, i32, i32, i32, i32, u32);
+API i32  STD BitBlt(H, i32, i32, i32, i32, H, i32, i32, u32);
+API i32  STD StretchBlt(H, i32, i32, i32, i32, H, i32, i32, i32, i32, u32);
+API i32  STD StretchDIBits(H, i32, i32, i32, i32, i32, i32, i32, i32, const void *, const void *, u32, u32);
+
+#define SRCCOPY        0x00CC0020
+#define BLACKNESS      0x00000042
+#define COLORONCOLOR   3
+#define HALFTONE       4
+#define DD_OK          0
+#define E_NOINTERFACE  0x80004002u
+#define DDERR_UNSUPPORTED   0x80004001u
+#define DDERR_INVALIDPARAMS 0x80070057u
+#define DDSCAPS_BACKBUFFER     0x00000004
+#define DDSCAPS_PRIMARYSURFACE 0x00000200
+#define DDSCL_NORMAL           8
+
+typedef struct { u32 size, flags, fourcc, bits, r, g, b, a; } PIXFMT;
+typedef struct {
+    u32 size, flags, height, width; i32 pitch; u32 backbuffers, mips, alphabits, reserved;
+    void *surface; u32 colorkeys[8]; PIXFMT fmt; u32 caps;
+} DDSD;                                             /* DDSURFACEDESC, 108 bytes */
+_Static_assert(sizeof(DDSD) == 108, "DDSURFACEDESC");
+
+/* Required by the compiler when there is no C library. */
+int _fltused = 0;
+#pragma function(memset, memcpy)
+void *memset(void *d, int c, u32 n) { volatile u8 *p = d; while (n--) *p++ = (u8)c; return d; }
+void *memcpy(void *d, const void *s, u32 n) { volatile u8 *p = d; const u8 *q = s; while (n--) *p++ = *q++; return d; }
+
+/* -------------------------------------------------------------------- Display */
+
+#define MAX_W 640
+#define MAX_H 480
+
+static H   g_window;
+static u32 g_width = 640, g_height = 400;
+/* Room after the image: the original game overruns it by 40 lines in some cases. */
+static u16 g_pixels[2][MAX_W * (MAX_H + 64)];
+static u32 g_front;                                 /* index of the displayed buffer */
+
+/* Largest num:den rectangle that fits, centered in the window. */
+static RECT fit(const RECT *c, i32 num, i32 den)
+{
+    RECT r;
+    i32 w = c->right, h = w * den / num;
+    if (h > c->bottom) { h = c->bottom; w = h * num / den; }
+    r.left = (c->right - w) / 2;  r.right  = r.left + w;
+    r.top  = (c->bottom - h) / 2; r.bottom = r.top + h;
+    return r;
+}
+
+/* Black bars around the image (GDI path). */
+static void bars(H dc, const RECT *c, const RECT *r)
+{
+    PatBlt(dc, 0, 0, r->left, c->bottom, BLACKNESS);
+    PatBlt(dc, r->right, 0, c->right - r->right, c->bottom, BLACKNESS);
+    PatBlt(dc, 0, 0, c->right, r->top, BLACKNESS);
+    PatBlt(dc, 0, r->bottom, c->right, c->bottom - r->bottom, BLACKNESS);
+}
+
+/* Scaling on the graphics card (Direct3D 9). The image is first doubled as is, then
+ * stretched with filtering: sharp, without unevenly sized pixels. */
+typedef struct {
+    u32 width, height, format, count, multisample, quality, swap; H window;
+    u32 windowed, depth, depth_format, flags, refresh, interval;
+} D3DPARAMS;
+#define ZOOM 2
+#define CALL(obj, index, type) ((type)(*(void ***)(obj))[index])
+typedef u32 (STD *ComFn)(void *);
+
+static void *g_d3d, *g_device, *g_target;            /* target = buffer shown by Direct3D */
+static void *g_image, *g_video;                      /* game image, video image */
+static i32   g_dev_w, g_dev_h;
+static u32   g_failures;                             /* after 3 failed creations: GDI */
+
+static void d3d_close(void)
+{
+    if (g_video)  CALL(g_video, 2, ComFn)(g_video);
+    if (g_image)  CALL(g_image, 2, ComFn)(g_image);
+    if (g_target) CALL(g_target, 2, ComFn)(g_target);
+    if (g_device) CALL(g_device, 2, ComFn)(g_device);
+    g_video = g_image = g_target = g_device = 0;
+}
+
+static int d3d_open(i32 w, i32 h)
+{
+    typedef void *(STD *Create9)(u32);
+    typedef u32 (STD *CreateDevice)(void *, u32, u32, H, u32, D3DPARAMS *, void **);
+    typedef u32 (STD *GetBackBuffer)(void *, u32, u32, u32, void **);
+    typedef u32 (STD *CreatePlain)(void *, u32, u32, u32, u32, void **, H);
+    D3DPARAMS p;
+    if (g_device && w == g_dev_w && h == g_dev_h) return 1;
+    d3d_close();
+    if (g_failures >= 3) return 0;
+    if (!g_d3d) {
+        H lib = LoadLibraryA("d3d9.dll");
+        Create9 create = lib ? (Create9)GetProcAddress(lib, "Direct3DCreate9") : 0;
+        if (!create || !(g_d3d = create(32))) { g_failures = 3; return 0; }
+    }
+    memset(&p, 0, sizeof p);
+    p.width = (u32)w; p.height = (u32)h; p.format = 22 /* X8R8G8B8 */; p.count = 1;
+    p.swap = 1 /* DISCARD */; p.window = g_window; p.windowed = 1; p.interval = 0x80000000; /* immediate */
+    /* 0x40: hardware processing; 0x02: keep the FPU precision, which the game relies on */
+    if (CALL(g_d3d, 16, CreateDevice)(g_d3d, 0, 1, g_window, 0x42, &p, &g_device) != DD_OK) {
+        g_device = 0; g_failures++; return 0;
+    }
+    if (CALL(g_device, 18, GetBackBuffer)(g_device, 0, 0, 0, &g_target) != DD_OK ||
+        CALL(g_device, 36, CreatePlain)(g_device, MAX_W * ZOOM, MAX_H * ZOOM, 23 /* R5G6B5 */, 0, &g_image, 0) != DD_OK ||
+        CALL(g_device, 36, CreatePlain)(g_device, MAX_W, MAX_H, 22 /* X8R8G8B8 */, 0, &g_video, 0) != DD_OK) {
+        d3d_close(); g_failures++; return 0;
+    }
+    g_dev_w = w; g_dev_h = h;
+    return 1;
+}
+
+/* Stretches a surface to the window, with black bars around it. */
+static int d3d_show(void *surface, const RECT *src, const RECT *dst)
+{
+    typedef u32 (STD *ColorFill)(void *, void *, const RECT *, u32);
+    typedef u32 (STD *Stretch)(void *, void *, const RECT *, void *, const RECT *, u32);
+    typedef u32 (STD *Present)(void *, const RECT *, const RECT *, H, void *);
+    CALL(g_device, 35, ColorFill)(g_device, g_target, 0, 0);
+    if (CALL(g_device, 34, Stretch)(g_device, surface, src, g_target, dst, 2 /* linear */) != DD_OK ||
+        CALL(g_device, 17, Present)(g_device, 0, 0, 0, 0) != DD_OK) {
+        d3d_close();                                /* driver restart, sleep...: recreated later */
+        return 0;
+    }
+    return 1;
+}
+
+static int d3d_present(const RECT *client, const RECT *r)
+{
+    typedef u32 (STD *LockRect)(void *, void *, const RECT *, u32);
+    struct { i32 pitch; u8 *bits; } lock;
+    RECT src = { 0, 0, (i32)g_width * ZOOM, (i32)g_height * ZOOM };
+    const u16 *in = g_pixels[g_front];
+    u32 x, y;
+    if (!d3d_open(client->right, client->bottom)) return 0;
+    if (CALL(g_image, 13, LockRect)(g_image, &lock, 0, 0) != DD_OK) { d3d_close(); return 0; }
+    for (y = 0; y < g_height; y++, in += MAX_W) {
+        u32 *a = (u32 *)(lock.bits + (i32)(y * ZOOM) * lock.pitch);
+        u32 *b = (u32 *)((u8 *)a + lock.pitch);
+        for (x = 0; x < g_width; x++) a[x] = b[x] = in[x] * 0x10001u;
+    }
+    CALL(g_image, 14, ComFn)(g_image);
+    return d3d_show(g_image, &src, r);
+}
+
+/* Videos must go through Direct3D too: once it has presented to a window, Windows may
+ * ignore what GDI draws there. */
+static int d3d_video(const RECT *client, const RECT *r, H dc, const RECT *sr)
+{
+    typedef u32 (STD *GetDCFn)(void *, H *);
+    typedef u32 (STD *ReleaseDCFn)(void *, H);
+    RECT src = { 0, 0, sr->right - sr->left, sr->bottom - sr->top };
+    H out;
+    if (src.right > MAX_W || src.bottom > MAX_H || !d3d_open(client->right, client->bottom)) return 0;
+    if (CALL(g_video, 15, GetDCFn)(g_video, &out) != DD_OK) { d3d_close(); return 0; }
+    BitBlt(out, 0, 0, src.right, src.bottom, dc, sr->left, sr->top, SRCCOPY);
+    CALL(g_video, 16, ReleaseDCFn)(g_video, out);
+    return d3d_show(g_video, &src, r);
+}
+
+static void present(void)
+{
+    struct { u32 size; i32 w, h; u16 planes, bits; u32 comp, image, x, y, used, important, mask[3]; } bmi;
+    RECT c, r;
+    H dc;
+    if (!g_window || !GetClientRect(g_window, &c) || c.right <= 0 || c.bottom <= 0) return;
+    r = fit(&c, (i32)g_width, (i32)g_height);
+    if (d3d_present(&c, &r)) return;
+    /* Fallback without Direct3D */
+    if (!(dc = GetDC(g_window))) return;
+    memset(&bmi, 0, sizeof bmi);
+    bmi.size = 40; bmi.w = MAX_W; bmi.h = -(i32)g_height; bmi.planes = 1; bmi.bits = 16;
+    bmi.comp = 3; /* BI_BITFIELDS */
+    bmi.mask[0] = 0xF800; bmi.mask[1] = 0x07E0; bmi.mask[2] = 0x001F;
+    bars(dc, &c, &r);
+    SetStretchBltMode(dc, COLORONCOLOR);
+    StretchDIBits(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                  0, 0, (i32)g_width, (i32)g_height, g_pixels[g_front], &bmi, 0, SRCCOPY);
+    ReleaseDC(g_window, dc);
+}
+
+/* The real Flip waited for the vertical blank (60 Hz): keep that pace. */
+static void wait_frame(void)
+{
+    static i64 freq, next;
+    i64 now, frame;
+    if (!freq) QueryPerformanceFrequency(&freq);
+    frame = (i64)((double)freq / 60.0);
+    QueryPerformanceCounter(&now);
+    if (now - next > frame || next - now > frame) next = now;   /* first call, or running late */
+    while (now < next) {
+        if ((double)(next - now) / (double)freq > 0.002) Sleep(1);
+        QueryPerformanceCounter(&now);
+    }
+    next += frame;
+}
+
+/* ----------------------------------------------------------- Screen surfaces */
+
+typedef struct { void **vtbl; u32 back; } Surface;  /* back: 0 = primary, 1 = back buffer */
+static void *surface_vtbl[36];
+static Surface g_primary = { surface_vtbl, 0 }, g_back = { surface_vtbl, 1 };
+
+static u16 *pixels_of(Surface *s) { return g_pixels[g_front ^ s->back]; }
+
+static void describe(Surface *s, DDSD *d)
+{
+    memset(d, 0, sizeof *d);
+    d->size = sizeof *d;
+    d->flags = 0x100F;                              /* CAPS|HEIGHT|WIDTH|PITCH|PIXELFORMAT */
+    d->width = g_width; d->height = g_height; d->pitch = MAX_W * 2;
+    d->fmt.size = sizeof d->fmt; d->fmt.flags = 0x40; d->fmt.bits = 16;
+    d->fmt.r = 0xF800; d->fmt.g = 0x07E0; d->fmt.b = 0x001F;
+    d->caps = s->back ? DDSCAPS_BACKBUFFER : DDSCAPS_PRIMARYSURFACE;
+}
+
+static u32 STD s_QueryInterface(Surface *s, void *iid, void **out) { (void)s; (void)iid; *out = 0; return E_NOINTERFACE; }
+static u32 STD s_ref(Surface *s) { (void)s; return 1; }   /* static objects */
+static u32 STD s_ok1(Surface *s) { (void)s; return DD_OK; }
+
+static u32 STD s_no2(Surface *s, u32 a) { (void)s; (void)a; return DDERR_UNSUPPORTED; }
+static u32 STD s_no3(Surface *s, u32 a, u32 b) { (void)s; (void)a; (void)b; return DDERR_UNSUPPORTED; }
+static u32 STD s_no4(Surface *s, u32 a, u32 b, u32 c) { (void)s; (void)a; (void)b; (void)c; return DDERR_UNSUPPORTED; }
+static u32 STD s_no6(Surface *s, u32 a, u32 b, u32 c, u32 d, u32 e) { (void)s; (void)a; (void)b; (void)c; (void)d; (void)e; return DDERR_UNSUPPORTED; }
+
+/* The game's only use: copying a video frame (a real surface) to the whole screen. */
+static u32 STD s_Blt(Surface *s, RECT *dst, void **src, RECT *sr, u32 flags, void *fx)
+{
+    typedef u32 (STD *GetDCFn)(void *, H *);
+    typedef u32 (STD *ReleaseDCFn)(void *, H);
+    void **v;
+    RECT c, r;
+    H dc, sdc;
+    u32 hr;
+    (void)s; (void)dst; (void)flags; (void)fx;
+    if (!src || !sr) return DDERR_UNSUPPORTED;
+    v = *(void ***)src;
+    if ((hr = ((GetDCFn)v[17])(src, &sdc)) != DD_OK) return hr;
+    GetClientRect(g_window, &c);
+    r = fit(&c, 4, 3);
+    if (!d3d_video(&c, &r, sdc, sr) && (dc = GetDC(g_window)) != 0) {
+        bars(dc, &c, &r);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, 0);
+        StretchBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                   sdc, sr->left, sr->top, sr->right - sr->left, sr->bottom - sr->top, SRCCOPY);
+        ReleaseDC(g_window, dc);
+    }
+    ((ReleaseDCFn)v[26])(src, sdc);
+    return DD_OK;
+}
+
+static u32 STD s_Flip(Surface *s, void *target, u32 flags)
+{
+    (void)s; (void)target; (void)flags;
+    wait_frame();
+    g_front ^= 1;
+    present();
+    return DD_OK;
+}
+
+static u32 STD s_GetAttachedSurface(Surface *s, u32 *caps, Surface **out) { (void)s; (void)caps; *out = &g_back; return DD_OK; }
+static u32 STD s_GetCaps(Surface *s, u32 *caps) { *caps = s->back ? DDSCAPS_BACKBUFFER : DDSCAPS_PRIMARYSURFACE; return DD_OK; }
+static u32 STD s_GetPixelFormat(Surface *s, PIXFMT *f) { DDSD d; describe(s, &d); *f = d.fmt; return DD_OK; }
+static u32 STD s_GetSurfaceDesc(Surface *s, DDSD *d) { describe(s, d); return DD_OK; }
+
+static u32 STD s_Lock(Surface *s, RECT *r, DDSD *d, u32 flags, H event)
+{
+    (void)flags; (void)event;
+    if (!d) return DDERR_INVALIDPARAMS;
+    describe(s, d);
+    d->flags |= 0x800;                              /* DDSD_LPSURFACE */
+    d->surface = pixels_of(s) + (r ? r->top * MAX_W + r->left : 0);
+    return DD_OK;
+}
+
+static u32 STD s_Unlock(Surface *s, void *p) { (void)p; if (!s->back) present(); return DD_OK; }
+
+static void *surface_vtbl[36] = {
+    s_QueryInterface, s_ref, s_ref,
+    s_no2, s_no2, s_Blt, s_no4, s_no6, s_no3, s_no3, s_no4, /* AddAttached .. EnumOverlayZOrders */
+    s_Flip, s_GetAttachedSurface, s_no2, s_GetCaps, s_no2, s_no3, /* .. GetColorKey */
+    s_no2, s_no2, s_no3, s_no2, s_GetPixelFormat, s_GetSurfaceDesc, s_no3, /* GetDC .. Initialize */
+    s_ok1, s_Lock, s_no2, s_ok1, s_no2, s_no3, s_no3, s_no2, /* IsLost .. SetPalette */
+    s_Unlock, s_no6, s_no2, s_no3
+};
+
+/* ---------------------------------------------------- IDirectDraw and IDirectDraw2 */
+
+typedef struct { void **vtbl; void **real; } Draw;
+static void *draw1_vtbl[23], *draw2_vtbl[24];
+static Draw g_draw1 = { draw1_vtbl, 0 }, g_draw2 = { draw2_vtbl, 0 };
+
+typedef struct { u32 a, b, c, d; } IID;
+static int same(const IID *x, const IID *y) { return x->a == y->a && x->b == y->b && x->c == y->c && x->d == y->d; }
+static const IID IID_Unknown = { 0x00000000, 0x00000000, 0x000000C0, 0x46000000 };
+static const IID IID_Draw1   = { 0x6C14DB80, 0x11CEA733, 0x200021A5, 0x60E50BAF };
+static const IID IID_Draw2   = { 0xB3A6F3E0, 0x11CF2B43, 0xAA00DEA2, 0x5633B900 };
+
+#define REAL(self, index, type) ((type)(*(void ***)(self)->real)[index])
+typedef u32 (STD *QIFn)(void *, const IID *, void **);
+typedef u32 (STD *RefFn)(void *);
+typedef u32 (STD *CoopFn)(void *, H, u32);
+typedef u32 (STD *CreateFn)(void *, DDSD *, void **, void *);
+
+static u32 STD d_QueryInterface(Draw *s, const IID *iid, void **out)
+{
+    u32 hr = REAL(s, 0, QIFn)(s->real, iid, out);
+    if (hr != DD_OK) return hr;
+    if (same(iid, &IID_Draw2))                                  { g_draw2.real = *out; *out = &g_draw2; }
+    else if (same(iid, &IID_Draw1) || same(iid, &IID_Unknown))  { g_draw1.real = *out; *out = &g_draw1; }
+    return DD_OK;
+}
+
+static u32 STD d_CreateSurface(Draw *s, DDSD *d, void **out, void *outer)
+{
+    if (d && (d->flags & 1) && (d->caps & DDSCAPS_PRIMARYSURFACE)) { *out = &g_primary; return DD_OK; }
+    return REAL(s, 6, CreateFn)(s->real, d, out, outer);
+}
+
+static u32 STD d_SetCooperativeLevel(Draw *s, H window, u32 flags)
+{
+    (void)flags;
+    g_window = window;
+    return REAL(s, 20, CoopFn)(s->real, window, DDSCL_NORMAL);
+}
+
+static u32 set_mode(u32 w, u32 h, u32 bits)
+{
+    MONITORINFO mi;
+    if (w != MAX_W || h > MAX_H || bits != 16) return DDERR_UNSUPPORTED;
+    g_width = w; g_height = h;
+    memset(&mi, 0, sizeof mi);
+    mi.size = sizeof mi;
+    /* Full screen but not "always on top", so Alt+Tab works normally. */
+    if (g_window && GetMonitorInfoA(MonitorFromWindow(g_window, 1), &mi))
+        SetWindowPos(g_window, (H)-2, mi.monitor.left, mi.monitor.top,
+                     mi.monitor.right - mi.monitor.left, mi.monitor.bottom - mi.monitor.top, 0x40);
+    return DD_OK;
+}
+static u32 STD d1_SetDisplayMode(Draw *s, u32 w, u32 h, u32 b) { (void)s; return set_mode(w, h, b); }
+static u32 STD d2_SetDisplayMode(Draw *s, u32 w, u32 h, u32 b, u32 hz, u32 f) { (void)s; (void)hz; (void)f; return set_mode(w, h, b); }
+static u32 STD d_RestoreDisplayMode(Draw *s) { (void)s; return DD_OK; }
+
+/* Forwards the call unchanged to the real DirectDraw: swaps "this", then jumps to the method. */
+#define FORWARD(n) static __declspec(naked) void f##n(void) { \
+    __asm mov eax, [esp + 4] __asm mov eax, [eax + 4] __asm mov [esp + 4], eax \
+    __asm mov ecx, [eax] __asm jmp dword ptr [ecx + n * 4] }
+FORWARD(1) FORWARD(2) FORWARD(3) FORWARD(4) FORWARD(5) FORWARD(7) FORWARD(8) FORWARD(9) FORWARD(10)
+FORWARD(11) FORWARD(12) FORWARD(13) FORWARD(14) FORWARD(15) FORWARD(16) FORWARD(17) FORWARD(18)
+FORWARD(22) FORWARD(23)
+
+#define COMMON d_QueryInterface, f1, f2, f3, f4, f5, d_CreateSurface, f7, f8, f9, f10, f11, f12, \
+               f13, f14, f15, f16, f17, f18, d_RestoreDisplayMode, d_SetCooperativeLevel
+static void *draw1_vtbl[23] = { COMMON, d1_SetDisplayMode, f22 };
+static void *draw2_vtbl[24] = { COMMON, d2_SetDisplayMode, f22, f23 };
+
+/* ------------------------------------------------------------ Exported functions */
+
+static void *g_real[8];
+static const char *const g_names[8] = {
+    "DirectDrawCreate", "DirectDrawCreateEx", "DirectDrawCreateClipper", "DirectDrawEnumerateA",
+    "DirectDrawEnumerateW", "DirectDrawEnumerateExA", "DirectDrawEnumerateExW", "DllGetClassObject"
+};
+
+static int load_real(void)
+{
+    char path[300];
+    u32 n, i;
+    H lib;
+    if (g_real[0]) return 1;
+    n = GetSystemDirectoryA(path, 260);
+    for (i = 0; i < 11; i++) path[n + i] = "\\ddraw.dll"[i];
+    if (!(lib = LoadLibraryA(path))) return 0;
+    for (i = 0; i < 8; i++) g_real[i] = GetProcAddress(lib, g_names[i]);
+    return g_real[0] != 0;
+}
+
+/* The game calls DirectDrawCreate only once, at startup, and is the only one to get our
+ * objects. Later calls come from DirectShow. (The caller's address is not reliable: Windows
+ * compatibility fixes sometimes sit in between.) */
+u32 STD My_DirectDrawCreate(void *guid, void **out, void *outer)
+{
+    u32 hr;
+    if (!load_real()) return DDERR_UNSUPPORTED;
+    hr = ((u32 (STD *)(void *, void **, void *))g_real[0])(guid, out, outer);
+    if (hr == DD_OK && !g_draw1.real) { g_draw1.real = *out; *out = &g_draw1; }
+    return hr;
+}
+
+#define EXPORT_FORWARD(name, i) __declspec(naked) void name(void) { \
+    __asm call load_real __asm jmp dword ptr [g_real + i * 4] }
+EXPORT_FORWARD(My_CreateEx, 1)
+EXPORT_FORWARD(My_CreateClipper, 2)
+EXPORT_FORWARD(My_EnumerateA, 3)
+EXPORT_FORWARD(My_EnumerateW, 4)
+EXPORT_FORWARD(My_EnumerateExA, 5)
+EXPORT_FORWARD(My_EnumerateExW, 6)
+EXPORT_FORWARD(My_DllGetClassObject, 7)
+
+i32 STD DllMain(H instance, u32 reason, void *reserved)
+{
+    (void)instance; (void)reserved;
+    if (reason == 1) SetProcessDPIAware();          /* real pixels, even with Windows scaling */
+    return 1;
+}
