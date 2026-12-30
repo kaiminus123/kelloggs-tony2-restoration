@@ -14,6 +14,7 @@ et aucun droit administrateur n'est nécessaire.
 - `Entrée` passe une vidéo et valide dans les menus, `Échap` met en pause.
 - Le personnage se déplace avec les flèches ou avec `Z` `Q` `S` `D` (`W` `A` `S` `D` sur un
   clavier QWERTY).
+- `F11` fait passer le jeu sur l'écran suivant ; ce choix est gardé pour les prochaines fois.
 - **Options > Supersmooth mode** fait passer l'affichage d'environ 36 à 60 images par seconde.
 - Les réglages et les parties sont enregistrés dans le registre, sous
   `HKEY_CURRENT_USER\Software\Kellogg\NewAdventures`.

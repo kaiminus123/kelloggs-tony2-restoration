@@ -19,7 +19,7 @@ typedef int            i32;
 typedef long long      i64;
 typedef void          *H;
 typedef struct { i32 left, top, right, bottom; } RECT;
-typedef struct { u32 size; RECT monitor, work; u32 flags; } MONITORINFO;
+typedef struct { u32 size; RECT monitor, work; u32 flags; char name[32]; } MONITORINFO; /* MONITORINFOEXA */
 
 #define API __declspec(dllimport)
 #define STD __stdcall
@@ -27,6 +27,7 @@ typedef struct { u32 size; RECT monitor, work; u32 flags; } MONITORINFO;
 /* kernel32 */
 API H    STD LoadLibraryA(const char *);
 API void*STD GetProcAddress(H, const char *);
+API H    STD GetModuleHandleA(const char *);
 API u32  STD GetSystemDirectoryA(char *, u32);
 API i32  STD QueryPerformanceCounter(i64 *);
 API i32  STD QueryPerformanceFrequency(i64 *);
@@ -39,6 +40,12 @@ API i32  STD SetWindowPos(H, H, i32, i32, i32, i32, u32);
 API H    STD MonitorFromWindow(H, u32);
 API i32  STD GetMonitorInfoA(H, MONITORINFO *);
 API i32  STD SetProcessDPIAware(void);
+API i32  STD EnumDisplayMonitors(H, const RECT *, i32 (STD *)(H, H, RECT *, i32), i32);
+API u16  STD GetAsyncKeyState(i32);
+API H    STD GetForegroundWindow(void);
+/* advapi32 */
+API i32  STD RegGetValueA(H, const char *, const char *, u32, u32 *, void *, u32 *);
+API i32  STD RegSetKeyValueA(H, const char *, const char *, u32, const void *, u32);
 /* gdi32 */
 API i32  STD SetStretchBltMode(H, i32);
 API i32  STD SetBrushOrgEx(H, i32, i32, void *);
@@ -103,6 +110,82 @@ static void bars(H dc, const RECT *c, const RECT *r)
     PatBlt(dc, 0, r->bottom, c->right, c->bottom - r->bottom, BLACKNESS);
 }
 
+/* ------------------------------------------------------------ Choice of screen */
+
+/* F11 moves the game to the next screen. The choice is kept with the game's settings. */
+#define VK_F11  0x7A
+#define HKCU    ((H)0x80000001)
+#define REG_KEY "Software\\Kellogg\\NewAdventures"
+#define REG_VAL "Screen"
+
+static H   g_monitors[16];
+static u32 g_monitor_count;
+
+static i32 STD add_monitor(H monitor, H dc, RECT *r, i32 param)
+{
+    (void)dc; (void)r; (void)param;
+    if (g_monitor_count < 16) g_monitors[g_monitor_count++] = monitor;
+    return 1;
+}
+
+static void list_monitors(void)
+{
+    g_monitor_count = 0;
+    EnumDisplayMonitors(0, 0, add_monitor, 0);
+}
+
+static int monitor_info(H monitor, MONITORINFO *mi)
+{
+    memset(mi, 0, sizeof *mi);
+    mi->size = sizeof *mi;
+    return GetMonitorInfoA(monitor, mi);
+}
+
+/* Full screen but not "always on top", so Alt+Tab works normally. */
+static void fill_monitor(H monitor)
+{
+    MONITORINFO mi;
+    if (g_window && monitor_info(monitor, &mi))
+        SetWindowPos(g_window, (H)-2, mi.monitor.left, mi.monitor.top,
+                     mi.monitor.right - mi.monitor.left, mi.monitor.bottom - mi.monitor.top, 0x40);
+}
+
+/* The screen saved last time if it is connected, otherwise the one the window is on. */
+static H saved_monitor(void)
+{
+    MONITORINFO mi;
+    char name[32];
+    u32 size = sizeof name, i, k;
+    if (RegGetValueA(HKCU, REG_KEY, REG_VAL, 2 /* REG_SZ */, 0, name, &size) == 0) {
+        list_monitors();
+        for (i = 0; i < g_monitor_count; i++) {
+            if (!monitor_info(g_monitors[i], &mi)) continue;
+            for (k = 0; k < 31 && name[k] && name[k] == mi.name[k]; k++) ;
+            if (name[k] == mi.name[k]) return g_monitors[i];
+        }
+    }
+    return MonitorFromWindow(g_window, 1);
+}
+
+static void check_screen_key(void)
+{
+    static int was_down;
+    int down = (GetAsyncKeyState(VK_F11) & 0x8000) && GetForegroundWindow() == g_window;
+    if (down && !was_down) {
+        H current = MonitorFromWindow(g_window, 2);
+        MONITORINFO mi;
+        u32 i, n = 0;
+        list_monitors();
+        for (i = 0; i < g_monitor_count; i++) if (g_monitors[i] == current) n = i + 1;
+        if (g_monitor_count > 1 && monitor_info(g_monitors[n % g_monitor_count], &mi)) {
+            fill_monitor(g_monitors[n % g_monitor_count]);
+            for (i = 0; i < 31 && mi.name[i]; i++) ;
+            RegSetKeyValueA(HKCU, REG_KEY, REG_VAL, 1 /* REG_SZ */, mi.name, i + 1);
+        }
+    }
+    was_down = down;
+}
+
 /* Scaling on the graphics card (Direct3D 9). The image is first doubled as is, then
  * stretched with filtering: sharp, without unevenly sized pixels. */
 typedef struct {
@@ -116,6 +199,7 @@ typedef u32 (STD *ComFn)(void *);
 static void *g_d3d, *g_device, *g_target;            /* target = buffer shown by Direct3D */
 static void *g_image, *g_video;                      /* game image, video image */
 static i32   g_dev_w, g_dev_h;
+static H     g_dev_monitor;
 static u32   g_failures;                             /* after 3 failed creations: GDI */
 
 static void d3d_close(void)
@@ -130,11 +214,14 @@ static void d3d_close(void)
 static int d3d_open(i32 w, i32 h)
 {
     typedef void *(STD *Create9)(u32);
+    typedef H (STD *GetAdapterMonitor)(void *, u32);
     typedef u32 (STD *CreateDevice)(void *, u32, u32, H, u32, D3DPARAMS *, void **);
     typedef u32 (STD *GetBackBuffer)(void *, u32, u32, u32, void **);
     typedef u32 (STD *CreatePlain)(void *, u32, u32, u32, u32, void **, H);
     D3DPARAMS p;
-    if (g_device && w == g_dev_w && h == g_dev_h) return 1;
+    H monitor = MonitorFromWindow(g_window, 2);
+    u32 i, adapter = 0;
+    if (g_device && w == g_dev_w && h == g_dev_h && monitor == g_dev_monitor) return 1;
     d3d_close();
     if (g_failures >= 3) return 0;
     if (!g_d3d) {
@@ -142,11 +229,14 @@ static int d3d_open(i32 w, i32 h)
         Create9 create = lib ? (Create9)GetProcAddress(lib, "Direct3DCreate9") : 0;
         if (!create || !(g_d3d = create(32))) { g_failures = 3; return 0; }
     }
+    /* Use the graphics card that drives the current screen */
+    for (i = CALL(g_d3d, 4, ComFn)(g_d3d); i-- > 0; )
+        if (CALL(g_d3d, 15, GetAdapterMonitor)(g_d3d, i) == monitor) adapter = i;
     memset(&p, 0, sizeof p);
     p.width = (u32)w; p.height = (u32)h; p.format = 22 /* X8R8G8B8 */; p.count = 1;
     p.swap = 1 /* DISCARD */; p.window = g_window; p.windowed = 1; p.interval = 0x80000000; /* immediate */
     /* 0x40: hardware processing; 0x02: keep the FPU precision, which the game relies on */
-    if (CALL(g_d3d, 16, CreateDevice)(g_d3d, 0, 1, g_window, 0x42, &p, &g_device) != DD_OK) {
+    if (CALL(g_d3d, 16, CreateDevice)(g_d3d, adapter, 1, g_window, 0x42, &p, &g_device) != DD_OK) {
         g_device = 0; g_failures++; return 0;
     }
     if (CALL(g_device, 18, GetBackBuffer)(g_device, 0, 0, 0, &g_target) != DD_OK ||
@@ -154,7 +244,7 @@ static int d3d_open(i32 w, i32 h)
         CALL(g_device, 36, CreatePlain)(g_device, MAX_W, MAX_H, 22 /* X8R8G8B8 */, 0, &g_video, 0) != DD_OK) {
         d3d_close(); g_failures++; return 0;
     }
-    g_dev_w = w; g_dev_h = h;
+    g_dev_w = w; g_dev_h = h; g_dev_monitor = monitor;
     return 1;
 }
 
@@ -282,6 +372,7 @@ static u32 STD s_Blt(Surface *s, RECT *dst, void **src, RECT *sr, u32 flags, voi
     u32 hr;
     (void)s; (void)dst; (void)flags; (void)fx;
     if (!src || !sr) return DDERR_UNSUPPORTED;
+    check_screen_key();
     v = *(void ***)src;
     if ((hr = ((GetDCFn)v[17])(src, &sdc)) != DD_OK) return hr;
     GetClientRect(g_window, &c);
@@ -302,6 +393,7 @@ static u32 STD s_Flip(Surface *s, void *target, u32 flags)
 {
     (void)s; (void)target; (void)flags;
     wait_frame();
+    check_screen_key();
     g_front ^= 1;
     present();
     return DD_OK;
@@ -375,15 +467,11 @@ static u32 STD d_SetCooperativeLevel(Draw *s, H window, u32 flags)
 
 static u32 set_mode(u32 w, u32 h, u32 bits)
 {
-    MONITORINFO mi;
+    static int placed;
     if (w != MAX_W || h > MAX_H || bits != 16) return DDERR_UNSUPPORTED;
     g_width = w; g_height = h;
-    memset(&mi, 0, sizeof mi);
-    mi.size = sizeof mi;
-    /* Full screen but not "always on top", so Alt+Tab works normally. */
-    if (g_window && GetMonitorInfoA(MonitorFromWindow(g_window, 1), &mi))
-        SetWindowPos(g_window, (H)-2, mi.monitor.left, mi.monitor.top,
-                     mi.monitor.right - mi.monitor.left, mi.monitor.bottom - mi.monitor.top, 0x40);
+    fill_monitor(placed ? MonitorFromWindow(g_window, 1) : saved_monitor());
+    placed = 1;
     return DD_OK;
 }
 static u32 STD d1_SetDisplayMode(Draw *s, u32 w, u32 h, u32 b) { (void)s; return set_mode(w, h, b); }
@@ -471,6 +559,10 @@ EXPORT_FORWARD(My_SetAppCompatData, 21)
 i32 STD DllMain(H instance, u32 reason, void *reserved)
 {
     (void)instance; (void)reserved;
-    if (reason == 1) SetProcessDPIAware();          /* real pixels, even with Windows scaling */
+    if (reason == 1) {                              /* real pixels, even with Windows scaling */
+        typedef i32 (STD *SetContext)(H);
+        SetContext set = (SetContext)GetProcAddress(GetModuleHandleA("user32.dll"), "SetProcessDpiAwarenessContext");
+        if (!set || !set((H)-4 /* per monitor, v2 */)) SetProcessDPIAware();
+    }
     return 1;
 }
