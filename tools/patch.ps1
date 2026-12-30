@@ -40,6 +40,15 @@ $Patches = @(
                          Name = 'Routine: wait for key release' }
     @{ Offset = 0x0F6FF; Before = 'E8 EC 1A 00 00'; After = 'E8 AE 68 03 00'; Name = 'Intro menu item: call the routine' }
 
+    # Ending video, after level 18: it had the same problem, because Enter closes the score
+    # screen just before. Wait for the key there too, before the check that the file exists.
+    # The routine uses the unused bytes after two functions:
+    #   L: call key_pressed ; dec eax ; jz W ; jmp [PathFileExistsA]
+    #   W: push 10 ; call [Sleep] ; jmp L
+    @{ Offset = 0x13F61; Before = '90 90 90 90 90 90 90 90 90 90 90 90 90 90'; After = 'E8 FA A2 FF FF 48 74 48 FF 25 54 62 44 00'; Name = 'Routine: wait for key release, ending (1/2)' }
+    @{ Offset = 0x13FB1; Before = '90 90 90 90 90 90 90 90 90 90'; After = '6A 0A FF 15 10 62 44 00 EB A6'; Name = 'Routine: wait for key release, ending (2/2)' }
+    @{ Offset = 0x0F3DB; Before = 'FF 15 54 62 44 00'; After = 'E8 81 4B 00 00 90'; Name = 'Ending video: call the routine' }
+
     # Random crash while playing: each image is loaded into a large block, then shrunk with
     # realloc, but its table of row addresses is not updated. Windows 98 shrank blocks in place;
     # current Windows may move them, and drawing the image across the edge of the screen then

@@ -27,7 +27,7 @@ et aucun droit administrateur n'est nécessaire.
 | En 640×480, le jeu efface 40 lignes après la fin de l'écran et plante au démarrage. C'est un bug d'origine, sans effet sous Windows 98. | Corrigé dans `Tony2.exe`. |
 | La langue était choisie par l'installeur ; sans elle, les menus sont vides. | Français par défaut. |
 | Les réglages et sauvegardes vont dans `HKEY_LOCAL_MACHINE`, réservé à l'administrateur. | Redirigés vers `HKEY_CURRENT_USER`. |
-| Le menu « Intro » n'affiche rien : la vidéo démarre avant que la touche Entrée soit relâchée, ce qui la coupe. | Le jeu attend le relâchement de la touche. |
+| Le menu « Intro » n'affiche rien, et la vidéo de fin (après le niveau 18) non plus : la vidéo démarre avant que la touche Entrée soit relâchée, ce qui la coupe. | Le jeu attend le relâchement de la touche. |
 | Le jeu plante au hasard en pleine partie : il garde les adresses d'images que Windows a déplacées en mémoire, ce que Windows 98 ne faisait pas. | Les images restent à leur place. |
 | Le mode 16 bits n'est plus qu'émulé, et l'image est corrompue après un Alt+Tab. | `ddraw.dll` affiche le jeu à la résolution du bureau. |
 | L'image saccade sur certains écrans : le jeu ne produit que 36 images par seconde, trop peu pour FreeSync, et Windows en saute sur un deuxième écran. | `ddraw.dll` renvoie chaque image plusieurs fois, environ 144 fois par seconde. |
