@@ -30,6 +30,7 @@ et aucun droit administrateur n'est nécessaire.
 | Le menu « Intro » n'affiche rien : la vidéo démarre avant que la touche Entrée soit relâchée, ce qui la coupe. | Le jeu attend le relâchement de la touche. |
 | Le jeu plante au hasard en pleine partie : il garde les adresses d'images que Windows a déplacées en mémoire, ce que Windows 98 ne faisait pas. | Les images restent à leur place. |
 | Le mode 16 bits n'est plus qu'émulé, et l'image est corrompue après un Alt+Tab. | `ddraw.dll` affiche le jeu à la résolution du bureau. |
+| L'image saccade sur certains écrans : le jeu ne produit que 36 images par seconde, trop peu pour FreeSync, et Windows en saute sur un deuxième écran. | `ddraw.dll` renvoie chaque image plusieurs fois, environ 144 fois par seconde. |
 
 ## Contenu du dépôt
 

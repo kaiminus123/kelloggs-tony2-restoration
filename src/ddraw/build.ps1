@@ -16,10 +16,11 @@ function Invoke-Tool([string]$Name) {
 try {
     # Windows functions used (name@argument bytes) -> import libraries
     $imports = @{
-        kernel32 = 'LoadLibraryA@4 GetProcAddress@8 GetModuleHandleA@4 GetSystemDirectoryA@8 QueryPerformanceCounter@4 QueryPerformanceFrequency@4 Sleep@4'
+        kernel32 = 'LoadLibraryA@4 GetProcAddress@8 GetModuleHandleA@4 GetSystemDirectoryA@8 QueryPerformanceCounter@4 QueryPerformanceFrequency@4 Sleep@4 CreateThread@24 SetThreadPriority@8 InitializeCriticalSection@4 EnterCriticalSection@4 LeaveCriticalSection@4'
+        winmm    = 'timeBeginPeriod@4'
         user32   = 'GetDC@4 ReleaseDC@8 GetClientRect@8 SetWindowPos@28 MonitorFromWindow@8 GetMonitorInfoA@8 SetProcessDPIAware@0 EnumDisplayMonitors@16 GetAsyncKeyState@4 GetForegroundWindow@0'
         advapi32 = 'RegGetValueA@28 RegSetKeyValueA@24'
-        gdi32    = 'SetStretchBltMode@8 SetBrushOrgEx@16 PatBlt@24 BitBlt@36 StretchBlt@44 StretchDIBits@52'
+        gdi32    = 'CreateCompatibleDC@4 CreateDIBSection@24 SelectObject@8 GdiFlush@0 SetStretchBltMode@8 SetBrushOrgEx@16 PatBlt@24 BitBlt@36 StretchBlt@44 StretchDIBits@52'
     }
     $libs = foreach ($dll in $imports.Keys) {
         $def = "$tmp\$dll.def"
